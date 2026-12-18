@@ -210,7 +210,7 @@ async function withRetry(label, fn, tries = 4) {
   for (let n = 1; ; n++) {
     try { return await fn(); }
     catch (e) {
-      if (n >= tries || /^(22|23|42)/.test(String(e?.code || ''))) throw e;   // ошибки данных и SQL повтором не лечатся
+      if (n >= tries || /^(21|22|23|42)/.test(String(e?.code || ''))) throw e;   // ошибки данных и SQL повтором не лечатся
       const wait = RETRY_BASE_MS * 2 ** (n - 1);
       console.warn(`⚠️ ${label}: попытка ${n} не удалась (${String(e?.message || 'ошибка').slice(0, 90)}), повтор через ${Math.round(wait / 1000)} с`);
       await sleep(wait);
@@ -266,7 +266,7 @@ async function fetchCatalogPage(offset) {
         return data;
       });
     } catch (e) {
-      const transient = [502, 503, 504].includes(e.response?.status) || (!e.response && /timeout|ECONNRESET|ECONNABORTED|ETIMEDOUT|EAI_AGAIN|socket hang up|network/i.test(`${e.code || ''} ${e.message || ''}`));
+      const transient = [500, 502, 503, 504].includes(e.response?.status) || (!e.response && /timeout|ECONNRESET|ECONNABORTED|ETIMEDOUT|EAI_AGAIN|socket hang up|network/i.test(`${e.code || ''} ${e.message || ''}`));
       if (e.response?.status === 403 && retries < 3) { retries++; await sleep(10000 * retries); }
       else if (transient && retries < 3) { retries++; console.warn(`⚠️ Al-Style: страница ${offset} не ответила (${e.code || e.response?.status || e.message}), повтор ${retries}/3`); await sleep(RETRY_BASE_MS * 2 * retries); }
       else throw e;
@@ -1057,7 +1057,7 @@ async function syncProductsToSupabase() {
   if (syncRunning) { console.log('⏭️ Синхронизация уже идёт, пропускаем'); return; }
   syncRunning = true;
   console.log('🔄 Синхронизация товаров с al-style...');
-  const start = Date.now(); let seenCount = 0, written = 0, unchanged = 0, offset = 0, total = null;
+  const start = Date.now(); let seenCount = 0, written = 0, unchanged = 0, dupes = 0, offset = 0, total = null;
   try {
     // 1) снимок базы: нужен, чтобы не переписывать неизменившиеся товары (раньше каждый час писали все 13 тысяч строк)
     let snapshot = null;
@@ -1084,6 +1084,7 @@ async function syncProductsToSupabase() {
           images: JSON.stringify(p.images||[]), category_id: p.category_id ? String(p.category_id) : null,
           raw_data: '{}', synced_at: new Date().toISOString(),
         };
+        if (seen.has(row.article)) { dupes++; continue; }   // тот же товар пришёл повторно (каталог сдвинулся между страницами): второй раз не пишем, иначе upsert падает
         seen.add(row.article);
         const prev = snapshot?.get(row.article);
         if (prev && prev.active && prev.sig === rowSig(row)) unchanged++; else pending.push(row);
@@ -1093,7 +1094,7 @@ async function syncProductsToSupabase() {
     } while (total && offset < total);
     await flush(true);
     seenCount = seen.size;
-    console.log(`✅ Синхронизация завершена: в Al-Style ${seenCount}, записано ${written}, без изменений ${unchanged}, за ${Math.round((Date.now()-start)/1000)}с`);
+    console.log(`✅ Синхронизация завершена: в Al-Style ${seenCount}, записано ${written}, без изменений ${unchanged}, за ${Math.round((Date.now()-start)/1000)}с${dupes ? `, повторов в выдаче ${dupes}` : ''}`);
     // Товары, которых нет в свежей выдаче (закончились у поставщика), прячем: обнуляем остаток.
     // Только если синк прошёл почти целиком, чтобы сбой API не скрыл весь каталог.
     if (snapshot && total && seenCount >= total * 0.9) {
@@ -1105,9 +1106,9 @@ async function syncProductsToSupabase() {
     cache.delete('search_all_products_v3'); if (redis) await redis.del('search_all_products_v3').catch(()=>{});
     if (lastSyncFailed) { lastSyncFailed = false; await sendTelegramNotification('✅ <b>Синхронизация каталога восстановилась</b>'); }
   } catch (e) {
-    lastSyncFailed = true;
+    const firstFailure = !lastSyncFailed; lastSyncFailed = true;
     console.error('❌ Ошибка синхронизации:', e.message);
-    await sendTelegramNotification(`⚠️ <b>Ошибка синхронизации каталога</b>\n${esc(e.message)}\nВ Al-Style просмотрено: ${seenCount || offset}${total ? ` из ${total}` : ''}, записано изменений: ${written}`);
+    if (firstFailure) await sendTelegramNotification(`⚠️ <b>Ошибка синхронизации каталога</b>\n${esc(e.message)}\nВ Al-Style просмотрено: ${seenCount || offset}${total ? ` из ${total}` : ''}, записано изменений: ${written}`);
   } finally {
     syncRunning = false;
   }
